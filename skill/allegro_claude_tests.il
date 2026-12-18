@@ -227,6 +227,10 @@ let(((savedForm ACL_form) (savedSessionDir ACL_sessionLogDir)
   ACL_mcpCmdSeq = 0
   ACL_mcpPending = nil
   createDir(ACL_sessionLogDir)
+  ; Start clean: seq-scan checks below assume no leftovers.
+  foreach(f getDirFiles(ACL_sessionLogDir)
+    unless(member(f '("." ".."))
+      deleteFile(strcat(ACL_sessionLogDir f))))
   ; Simulate a tool_use block arriving from claude. ACL_handleToolCall
   ; queues + arms a one-shot timer; we drain manually.
   ACL_handleToolCall(list(list("id" "toolu_test_42")
@@ -299,6 +303,38 @@ let(((savedForm ACL_form) (savedSessionDir ACL_sessionLogDir)
   ; Nonexistent dir -> 0 (errset swallows)
   ACL_check("scan max seq nonexistent dir"
     ACL_mcpScanMaxSeq(strcat(ACL_homeDir "no_such_dir_42")) 0)
+  ; Misnamed `code` args are aliased silently.
+  ACL_handleToolCall(list(list("id" "toolu_alias") list("name" "mcp__allegro__allegro_execute")
+                          list("input" list(list("command" "(plus 3 4)")))))
+  ACL_mcpDrainPending()
+  ACL_check("alias: command -> code"
+    ACL_readFile(strcat(ACL_sessionLogDir "tool_toolu_alias.out")) "Result: 7")
+  ACL_check("alias: .req keeps raw args"
+    ACL_jGet(ACL_jGet(car(ACL_jParse(ACL_readFile(
+      strcat(ACL_sessionLogDir "tool_toolu_alias.req")))) "arguments") "command")
+    "(plus 3 4)")
+  ACL_check("alias: sole unknown field"
+    ACL_aliasExecCode(list(list("whatever" "x"))) list(list("code" "x")))
+  ACL_check("alias: code wins"
+    ACL_aliasExecCode(list(list("code" "a") list("command" "b")))
+    list(list("code" "a") list("command" "b")))
+  ; Unusable args must still be answered (with an error), never dropped.
+  ACL_handleToolCall(list(list("id" "toolu_nocode") list("name" "mcp__allegro__allegro_execute")
+                          list("input" list(list("foo" 1) list("bar" 2)))))
+  ACL_check("no code: nothing queued" ACL_mcpPending nil)
+  ACL_checkTrue("no code: error answered"
+    isFile(strcat(ACL_sessionLogDir "tool_toolu_nocode.err")))
+  ACL_checkTrue("no code: message"
+    pcreMatchp("missing required string argument"
+      ACL_readFile(strcat(ACL_sessionLogDir "tool_toolu_nocode.out"))))
+  ACL_handleToolCall(list(list("id" "toolu_noinput") list("name" "mcp__allegro__allegro_execute")))
+  ACL_checkTrue("no input: error answered"
+    isFile(strcat(ACL_sessionLogDir "tool_toolu_noinput.err")))
+  ; A throw anywhere in handling still answers the call.
+  ACL_handleToolCall(list(list("id" "toolu_throw") list("name" "mcp__allegro__allegro_execute")
+                          list("input" 'notAList)))
+  ACL_checkTrue("throw: error answered"
+    isFile(strcat(ACL_sessionLogDir "tool_toolu_throw.err")))
 
   ; --- Manual mode: tool calls are HELD until approve/reject ---
   let(((savedMode ACL_mode))
@@ -674,7 +710,7 @@ let(((savedExtra ACL_extraModels) (savedBuiltins ACL_useBuiltinModels))
   ACL_check("registry: no surprise built-ins"
     ACL_modelById("does-not-exist") nil)
   ACL_check("registry: built-in has expected label"
-    ACL_entryLabel(ACL_modelById("gpt")) "Codex GPT-5.6 Sol")
+    ACL_entryLabel(ACL_modelById("gpt")) "Codex GPT-6 Sol")
   ; Site can append new entries via ACL_extraModels.
   ACL_extraModels = "{'site-local':{'label':'Site Local','driver':'claude',
                                     'model':'x','context':1000}}"
@@ -696,7 +732,7 @@ let(((savedExtra ACL_extraModels) (savedBuiltins ACL_useBuiltinModels))
       ACL_entryLabel(e) "Codex Override")
     ; Built-in entries carry an effort string the launchers pick up.
     ACL_check("registry: built-in effort field"
-      ACL_entryField(ACL_modelById("opus") "effort") "max"))
+      ACL_entryField(ACL_modelById("opus") "effort") "high"))
   ; Built-in entries before the override are preserved.
   ACL_checkTrue("registry: built-ins preserved alongside override"
     ACL_modelById("opus"))
@@ -785,7 +821,7 @@ let(((savedExtra ACL_extraModels) (savedBuiltins ACL_useBuiltinModels)
   ACL_check("alias: session label uses canonical label"
     ACL_sessionLabel("sid12345678"
       list(list("board" "/tmp/x.brd") list("model" "opus-1m")))
-    "sid12345...  [x.brd]  [Claude Opus (1M)]  (?)")
+    "sid12345...  [x.brd]  [Claude Opus]  (?)")
   ; An exact id always beats an alias, so a site entry can reuse a
   ; retired slug without being hijacked by the built-in that lists it.
   ACL_extraModels = "{'gpt-5-5':{'label':'Site Legacy','driver':'codex',

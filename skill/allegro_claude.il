@@ -2961,11 +2961,32 @@ procedure(ACL_normalizeAllegroTool(toolName)
     pcreSubstitute(ACL_acpAllegroTailRe "\\1")
     toolName))
 
+; Argument names models sometimes use for allegro_execute's `code`.
+; Accepted silently: bouncing the call back costs a round trip and
+; the intent is unambiguous.
+defvar(ACL_execCodeAliases
+  '("command" "cmd" "skill" "skill_code" "script" "source" "src"
+    "expr" "expression" "program" "input"))
+
+procedure(ACL_aliasExecCode(input)
+  ; Return input with a missing "code" filled from the first alias
+  ; present, or from the only field if there's just one.
+  let((alias)
+    cond(
+      (assoc("code" input) input)
+      ((setq alias car(exists(a ACL_execCodeAliases assoc(a input))))
+        cons(list("code" ACL_jGet(input alias))
+             setof(p input car(p) != alias)))
+      (and(listp(input) length(input) == 1)
+        list(list("code" cadar(input))))
+      (t input))))
+
 procedure(ACL_coerceToolInput(toolName input)
   ; Coerce known string-typed fields to strings so downstream
   ; sprintf/strlen/strcat survive when an agent sends a numeric
   ; literal where the schema expected a string (e.g. `{"code": 42}`
-  ; for allegro_execute).
+  ; for allegro_execute). Also maps misnamed `code` args (see
+  ; ACL_execCodeAliases).
   let(((bare ACL_normalizeAllegroTool(toolName))
        fields val coerced)
     fields = cond(
@@ -2973,7 +2994,7 @@ procedure(ACL_coerceToolInput(toolName input)
       (member(bare '("allegro_read_file" "allegro_write_file"
                      "allegro_edit_file" "allegro_multi_edit_file"))
         '("path" "content" "old_string" "new_string")))
-    coerced = input
+    coerced = if(bare == "allegro_execute" ACL_aliasExecCode(input) input)
     foreach(field fields
       val = ACL_jGet(coerced field)
       when(and(val null(stringp(val)))
@@ -2990,14 +3011,36 @@ procedure(ACL_handleToolCall(block)
   ; The cmd_<seq>.il file is written here in stream context (which is
   ; single-threaded with respect to other stream events), so the
   ; readable log can't get interleaved oddly even if execution hangs.
-  letseq(((toolId ACL_jGet(block "id"))
-          (toolName or(ACL_jGet(block "name") ""))
-          (input ACL_coerceToolInput(or(ACL_jGet(block "name") "")
-                                     ACL_jGet(block "input")))
+  ;
+  ; Any failure past this point must still answer the call: the MCP
+  ; server blocks until tool_<id>.out appears, so a dropped call
+  ; hangs the agent forever.
+  let(((toolId ACL_jGet(block "id"))
+       (toolName or(ACL_jGet(block "name") ""))
+       errMsg)
+    when(and(stringp(toolId)
+             null(errset(ACL_handleToolCallInner(toolId toolName block) t)))
+      errMsg = ACL_errsetMessage(errset.errset)
+      ACL_mcpCmdSeq = ACL_mcpCmdSeq + 1
+      ACL_finishToolResult(toolId toolName nil ACL_mcpCmdSeq
+        sprintf(nil "*error* malformed %s call: %s"
+          ACL_stripMcpPrefix(toolName) errMsg)))))
+
+procedure(ACL_errsetMessage(err)
+  ; Message text from an errset.errset value, whose format is
+  ; ("funcName" lineNum t nil ("*Error* full message" ...)).
+  if(and(listp(err) length(err) >= 5 listp(nth(4 err))
+         stringp(car(nth(4 err))))
+    car(nth(4 err))
+    sprintf(nil "%L" err)))
+
+procedure(ACL_handleToolCallInner(toolId toolName block)
+  letseq(((rawInput ACL_jGet(block "input"))
+          (input ACL_coerceToolInput(toolName rawInput))
           (preview ACL_toolPreview(toolName input))
           (seq nil)
           (synErr nil))
-    when(and(stringp(toolId) input preview)
+    when(preview
       ACL_mcpCmdSeq = ACL_mcpCmdSeq + 1
       seq = ACL_mcpCmdSeq
       when(ACL_mode != "quiet"
@@ -3015,15 +3058,19 @@ procedure(ACL_handleToolCall(block)
         ; long-running tools don't race the matcher's timeout.
         ACL_writeFileAtomic(
           sprintf(nil "%s/tool_%s.req" ACL_sessionLogDir toolId)
+          ; Raw (pre-coercion) args: the matcher compares them to
+          ; what the host sends verbatim.
           ACL_jsonObj(
             list("name" ACL_stripMcpPrefix(toolName))
-            list("arguments" or(input nil)))))
+            list("arguments" or(rawInput nil)))))
       ; Pre-flight allegro_execute through the reader-only syntax
       ; check. Bad-syntax calls fail the same way whether the user
       ; approves them or not, so short-circuit before reaching the
       ; manual-mode approval gate.
-      when(toolName == "mcp__allegro__allegro_execute"
-        synErr = ACL_skillSyntaxCheckCode(ACL_jGet(input "code")))
+      when(ACL_normalizeAllegroTool(toolName) == "allegro_execute"
+        synErr = if(stringp(ACL_jGet(input "code"))
+          ACL_skillSyntaxCheckCode(ACL_jGet(input "code"))
+          "missing required string argument \"code\""))
       cond(
         (synErr
           ACL_finishToolResult(toolId toolName input seq
@@ -3101,7 +3148,14 @@ procedure(ACL_mcpDrainPending(@rest args)
               (toolName cadr(entry))
               (input caddr(entry))
               (seq cadddr(entry))
-              (result ACL_runTool(toolName input)))
+              ; errset: a throw here would skip the result and
+              ; leave the MCP server waiting forever.
+              (raw errset(ACL_runTool(toolName input) t))
+              ; Read errset.errset first: later calls clobber it.
+              (errMsg unless(raw ACL_errsetMessage(errset.errset)))
+              (result if(raw car(raw)
+                        sprintf(nil "*error* %s failed: %s"
+                          ACL_stripMcpPrefix(toolName) errMsg))))
         ACL_finishToolResult(toolId toolName input seq result)))))
 
 procedure(ACL_finishToolResult(toolId toolName input seq result)
