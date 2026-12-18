@@ -39,6 +39,20 @@ procedure(ACL_checkTrue(name got)
   ; `ACL_check("...", and(x t), t)` idiom.
   ACL_check(name and(got t) t))
 
+; Scratch session log dir for tests that feed synthetic tool calls
+; through the stream parsers: those calls write cmd_/tool_ files, which
+; must not land in the user's real logs dir.
+procedure(ACL_testScratchDir(name)
+  let(((dir strcat(ACL_homeDir name "/")))
+    createDir(dir)
+    dir))
+
+procedure(ACL_testRemoveDir(dir)
+  foreach(f getDirFiles(dir)
+    unless(member(f '("." ".."))
+      errset(deleteFile(strcat(dir f)))))
+  errset(deleteDir(dir)))
+
 ACL_testPass = 0
 ACL_testFail = 0
 
@@ -228,9 +242,8 @@ let(((savedForm ACL_form) (savedSessionDir ACL_sessionLogDir)
   ACL_mcpPending = nil
   createDir(ACL_sessionLogDir)
   ; Start clean: seq-scan checks below assume no leftovers.
-  foreach(f getDirFiles(ACL_sessionLogDir)
-    unless(member(f '("." ".."))
-      deleteFile(strcat(ACL_sessionLogDir f))))
+  ACL_testRemoveDir(ACL_sessionLogDir)
+  createDir(ACL_sessionLogDir)
   ; Simulate a tool_use block arriving from claude. ACL_handleToolCall
   ; queues + arms a one-shot timer; we drain manually.
   ACL_handleToolCall(list(list("id" "toolu_test_42")
@@ -1849,8 +1862,12 @@ printf("\n--- Codex tool-complete returns to Thinking ---\n")
 ; mcpToolCall item/started flips status to "Using X..."; the matching
 ; item/completed must flip it back to "Thinking..." so the bar doesn't
 ; stay pinned to a stale tool name while the model reasons.
-let(((savedStatus ACL_statusText) (savedForm ACL_form))
+let(((savedStatus ACL_statusText) (savedForm ACL_form)
+     (savedSessionDir ACL_sessionLogDir) (savedPending ACL_mcpPending)
+     (savedSeq ACL_mcpCmdSeq))
   ACL_form = nil  ; setStatus updates ACL_statusText regardless
+  ; The argless allegro_execute below is answered with an error.
+  ACL_sessionLogDir = ACL_testScratchDir("codex_status_test")
   ACL_codexProcessLine(strcat(
     "{\"method\":\"item/started\",\"params\":{\"item\":"
     "{\"type\":\"mcpToolCall\",\"server\":\"allegro\","
@@ -1889,6 +1906,10 @@ let(((savedStatus ACL_statusText) (savedForm ACL_form))
     "\"command\":\"echo hello\",\"id\":\"c1\"}}}"))
   ACL_check("status after commandExecution returns"
     ACL_statusText "Thinking...")
+  ACL_testRemoveDir(ACL_sessionLogDir)
+  ACL_sessionLogDir = savedSessionDir
+  ACL_mcpPending = savedPending
+  ACL_mcpCmdSeq = savedSeq
   ACL_statusText = savedStatus
   ACL_form = savedForm)
 
@@ -2166,7 +2187,12 @@ let(((savedQueue ACL_pendingChatQueue) (savedLog ACL_logContent)
      (savedSteerCount ACL_codexInflightSteerCount)
      (savedInflight ACL_codexInflightSend)
      (savedTurnId ACL_codexCurrentTurnId)
-     (savedThreadStarted ACL_codexThreadStarted))
+     (savedThreadStarted ACL_codexThreadStarted)
+     (savedSessionDir ACL_sessionLogDir) (savedPending ACL_mcpPending)
+     (savedSeq ACL_mcpCmdSeq))
+  ; The mcpToolCall item below queues a real tool call; keep its
+  ; cmd_/tool_ files out of the user's logs dir.
+  ACL_sessionLogDir = ACL_testScratchDir("codex_steer_test")
   ACL_useBuiltinModels = nil
   ACL_extraModels = "{'csftest':{'driver':'codex','model':'x'}}"
   ACL_activeEntry = ACL_modelById("csftest")
@@ -2242,7 +2268,11 @@ let(((savedQueue ACL_pendingChatQueue) (savedLog ACL_logContent)
   ACL_logUnflushed = savedUnflushed
   ACL_logContent = savedLog
   ACL_pendingChatQueue = savedQueue
-  ACL_form = savedForm)
+  ACL_form = savedForm
+  ACL_testRemoveDir(ACL_sessionLogDir)
+  ACL_sessionLogDir = savedSessionDir
+  ACL_mcpPending = savedPending
+  ACL_mcpCmdSeq = savedSeq)
 
 printf("\n--- Codex display-queue drain on turn end ---\n")
 ; Regression guard: when codex batches every queued user message
@@ -3276,6 +3306,15 @@ let((proc buf ready)
   ipcKillProcess(proc))
 
 printf("\n--- Agent Process (per-driver) ---\n")
+; The session log dir switches from ACL_logDir to logs/<sid>/ once
+; the agent reports its session id, so a cmd seq taken before then
+; isn't comparable with one taken after. A mark pairs the seq with
+; its dir; a dir change means every cmd in the new dir is new.
+procedure(ACL_testCmdMark()
+  list(ACL_sessionLogDir ACL_mcpScanMaxSeq(ACL_sessionLogDir)))
+procedure(ACL_testCmdSince(mark)
+  ACL_mcpScanMaxSeq(ACL_sessionLogDir) >
+    if(car(mark) == ACL_sessionLogDir cadr(mark) 0))
 ; End-to-end smoke for every driver on PATH; missing tools just skip.
 ; Codex tests can flake because the codex model sometimes invents non-
 ; existent MCP methods (resources/*, update_plan) before our tool.
@@ -3334,7 +3373,7 @@ let(((savedFast ACL_fast)
         ; final-text capture.
         let(((expected sprintf(nil "ACL-PROBE-%d" stringToTime(getCurrentTime())))
              (before strlen(ACL_logString()))
-             (cmdSeqBefore ACL_mcpScanMaxSeq(ACL_sessionLogDir)))
+             (cmdMark ACL_testCmdMark()))
           ; Tool-availability probe: before invoking allegro_execute,
           ; confirm the model can see it in its tool list. The check
           ; both reads the model's text reply (DONE / MISSING) AND
@@ -3353,7 +3392,7 @@ let(((savedFast ACL_fast)
             ; can race the actual DONE reply.
             letseq(((availDeadline 180)
                     (graceAfterText 12)
-                    (availBaseSeq ACL_mcpScanMaxSeq(ACL_sessionLogDir))
+                    (availMark ACL_testCmdMark())
                     (availExec nil)
                     (availExecAt nil)
                     (textAt nil)
@@ -3362,7 +3401,7 @@ let(((savedFast ACL_fast)
                 unless(availDone
                   ACL_mcpDrainPending()
                   when(null(availExec)
-                    when(ACL_mcpScanMaxSeq(ACL_sessionLogDir) > availBaseSeq
+                    when(ACL_testCmdSince(availMark)
                       availExec = t
                       availExecAt = i))
                   when(and(ACL_gotText null(textAt))
@@ -3371,12 +3410,11 @@ let(((savedFast ACL_fast)
                            (i - max(textAt availExecAt)) > graceAfterText)
                     availDone = t)
                   ipcSleep(1))))
-            let(((reply or(substring(ACL_logString() logBefore + 1) ""))
-                 (cmdSeqAfter ACL_mcpScanMaxSeq(ACL_sessionLogDir)))
+            let(((reply or(substring(ACL_logString() logBefore + 1) "")))
               ACL_checkTrue(strcat(driver ": tool advertised to model")
                 and(pcreMatchp("(?i)\\bDONE\\b" reply)
                     null(pcreMatchp("(?i)\\bMISSING\\b" reply))
-                    cmdSeqAfter > cmdSeqBefore))))
+                    ACL_testCmdSince(cmdMark)))))
           ACL_runtimeProbe = expected
           ACL_responseBuf = ""
           ACL_gotText = nil
@@ -3391,7 +3429,7 @@ let(((savedFast ACL_fast)
           ; outer deadline.
           letseq(((deadline 180)
                   (graceAfterText 8)
-                  (probeBaseSeq ACL_mcpScanMaxSeq(ACL_sessionLogDir))
+                  (probeMark ACL_testCmdMark())
                   (foundExec nil)
                   (execAtSec nil)
                   (textAtSec nil)
@@ -3402,7 +3440,7 @@ let(((savedFast ACL_fast)
                 ; so the drain has to happen by hand every tick.
                 ACL_mcpDrainPending()
                 when(null(foundExec)
-                  when(ACL_mcpScanMaxSeq(ACL_sessionLogDir) > probeBaseSeq
+                  when(ACL_testCmdSince(probeMark)
                     foundExec = t
                     execAtSec = i))
                 when(and(ACL_gotText null(textAtSec))
