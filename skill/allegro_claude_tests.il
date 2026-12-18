@@ -48,9 +48,14 @@ procedure(ACL_testScratchDir(name)
     dir))
 
 procedure(ACL_testRemoveDir(dir)
-  foreach(f getDirFiles(dir)
+  ; Recursive; dir must end in "/". getDirFiles throws on a
+  ; missing dir.
+  foreach(f and(isDir(dir) getDirFiles(dir))
     unless(member(f '("." ".."))
-      errset(deleteFile(strcat(dir f)))))
+      let(((path strcat(dir f)))
+        if(isDir(path)
+          ACL_testRemoveDir(strcat(path "/"))
+          errset(deleteFile(path))))))
   errset(deleteDir(dir)))
 
 ACL_testPass = 0
@@ -64,6 +69,15 @@ ACL_testFail = 0
 ACL_testSavedSessionsFile = ACL_sessionsFile
 ACL_sessionsFile = strcat(ACL_homeDir "sessions_test_run.json")
 errset(deleteFile(ACL_sessionsFile))
+; Same for the logs dir: session inits, tool calls and exec journals
+; in the unit tests would otherwise leave dirs and files in the user's
+; real logs/. Removed below the final results line.
+ACL_testSavedLogDir = ACL_logDir
+ACL_testSavedSessionLogDir = ACL_sessionLogDir
+ACL_logDir = strcat(ACL_homeDir "logs_test_run/")
+ACL_testRemoveDir(ACL_logDir)
+createDir(ACL_logDir)
+ACL_sessionLogDir = ACL_logDir
 
 printf("\n--- JSON Parser ---\n")
 ; Primitives
@@ -3320,7 +3334,12 @@ procedure(ACL_testCmdSince(mark)
 ; existent MCP methods (resources/*, update_plan) before our tool.
 let(((savedFast ACL_fast)
      (savedClaudeArgs ACL_claudeArgs)
-     (savedActive ACL_activeEntry))
+     (savedActive ACL_activeEntry)
+     (savedLogDir ACL_logDir))
+  ; allegro_mcp.py looks for session dirs under the real logs/ (next
+  ; to itself), so live agents must use it; each test session's dir
+  ; is removed after its agent stops.
+  ACL_logDir = ACL_testSavedLogDir
   ACL_fast = t
   ACL_claudeArgs = strcat(
     if(ACL_nonEmpty(ACL_claudeArgs) strcat(ACL_claudeArgs " ") "")
@@ -3461,6 +3480,9 @@ let(((savedFast ACL_fast)
                     ACL_nonEmpty(expected)
                     nindex(tail expected))))))
         ACL_stopAgent()
+        when(and(ACL_sessionLogDir ACL_sessionLogDir != ACL_logDir)
+          ACL_testRemoveDir(ACL_sessionLogDir))
+        ACL_sessionLogDir = ACL_logDir
         ACL_check(strcat(driver ": stop") ACL_proc nil)
         ACL_check(strcat(driver ": no stream errors")
           ACL_streamErrorCount 0)
@@ -3471,6 +3493,8 @@ let(((savedFast ACL_fast)
             ACL_codexMcpErrorCount 0)))
         (t
           printf("  SKIP: %s not in PATH\n" driver)))))
+  ACL_logDir = savedLogDir
+  ACL_sessionLogDir = ACL_logDir
   ACL_fast = savedFast
   ACL_claudeArgs = savedClaudeArgs
   ACL_activeEntry = savedActive)
@@ -3482,3 +3506,6 @@ printf("\n=== Results: %d passed, %d failed ===\n\n" ACL_testPass ACL_testFail)
 ; file is untouched either way.
 errset(deleteFile(ACL_sessionsFile))
 ACL_sessionsFile = ACL_testSavedSessionsFile
+ACL_testRemoveDir(ACL_logDir)
+ACL_logDir = ACL_testSavedLogDir
+ACL_sessionLogDir = ACL_testSavedSessionLogDir
